@@ -1349,5 +1349,207 @@ class TestDashboardQOLFeatures(unittest.TestCase):
             loop.close()
 
 
+class TestShutdownAndNullResilience(unittest.TestCase):
+    def test_gql_request_exits_immediately_on_close_requested(self):
+        """Verify gql_request aborts immediately on ExitRequest and LoginException without retrying"""
+        from twitch import Twitch
+        from exceptions import ExitRequest, LoginException
+        from constants import GQL_QUERIES
+
+        twitch_obj = Twitch.__new__(Twitch)
+        twitch_obj._close_requested = asyncio.Event()
+        twitch_obj._qgl_limiter = MagicMock()
+        twitch_obj.get_auth = AsyncMock()
+        twitch_obj.request = MagicMock()
+
+        loop = asyncio.new_event_loop()
+        try:
+            # Case A: close_requested already set before loop enters
+            twitch_obj._close_requested.set()
+            with self.assertRaises(ExitRequest):
+                loop.run_until_complete(twitch_obj.gql_request(GQL_QUERIES["Inventory"]))
+            twitch_obj.get_auth.assert_not_awaited()
+
+            # Case B: ExitRequest raised mid-flight inside request()
+            twitch_obj._close_requested.clear()
+            cm = MagicMock()
+            cm.__aenter__ = AsyncMock(side_effect=ExitRequest())
+            cm.__aexit__ = AsyncMock(return_value=False)
+            twitch_obj.request = MagicMock(return_value=cm)
+            limiter_cm = MagicMock()
+            limiter_cm.__aenter__ = AsyncMock()
+            limiter_cm.__aexit__ = AsyncMock(return_value=False)
+            twitch_obj._qgl_limiter = limiter_cm
+
+            with self.assertRaises(ExitRequest):
+                loop.run_until_complete(twitch_obj.gql_request(GQL_QUERIES["Inventory"]))
+            # Must not retry: get_auth called only once
+            self.assertEqual(twitch_obj.get_auth.await_count, 1)
+
+            # Case C: LoginException raised mid-flight inside request()
+            cm.__aenter__ = AsyncMock(side_effect=LoginException("Unauthorized"))
+            with self.assertRaises(LoginException):
+                loop.run_until_complete(twitch_obj.gql_request(GQL_QUERIES["Inventory"]))
+            self.assertEqual(twitch_obj.get_auth.await_count, 2)
+        finally:
+            loop.close()
+
+    def test_health_check_loop_stops_on_close_requested(self):
+        """Verify _health_check_loop stops writing heartbeats once close_requested is set"""
+        from twitch import Twitch
+
+        twitch_obj = Twitch.__new__(Twitch)
+        twitch_obj._close_requested = asyncio.Event()
+        twitch_obj.update_healthcheck = MagicMock()
+        twitch_obj.metrics = MagicMock()
+
+        loop = asyncio.new_event_loop()
+        try:
+            # Already requested -> stops immediately
+            twitch_obj._close_requested.set()
+            loop.run_until_complete(twitch_obj._health_check_loop())
+            twitch_obj.update_healthcheck.assert_not_called()
+
+            # Flips after 1 iteration
+            twitch_obj._close_requested.clear()
+
+            async def fake_sleep(_seconds):
+                twitch_obj._close_requested.set()
+
+            with patch("twitch.asyncio.sleep", side_effect=fake_sleep):
+                loop.run_until_complete(twitch_obj._health_check_loop())
+            twitch_obj.update_healthcheck.assert_called_once()
+            twitch_obj.metrics.heartbeat.assert_called_once()
+        finally:
+            loop.close()
+
+    def test_shutdown_watchdog_and_close_resilience(self):
+        """Verify close() spawns a single watchdog and _shutdown_watchdog alerts & force-exits"""
+        from twitch import Twitch
+        from constants import State
+
+        twitch_obj = Twitch.__new__(Twitch)
+        twitch_obj._state = State.IDLE
+        twitch_obj._state_change = asyncio.Event()
+        twitch_obj._close_requested = asyncio.Event()
+        twitch_obj._watchdog_task = None
+        twitch_obj.discord = MagicMock()
+        twitch_obj.discord.send_shutdown_stuck_alert = AsyncMock(return_value=True)
+        twitch_obj.healthcheck = MagicMock()
+
+        # 1. close() without a running event loop should not raise RuntimeError
+        twitch_obj.close()
+        self.assertTrue(twitch_obj.close_requested)
+        self.assertEqual(twitch_obj._state, State.EXIT)
+
+        # 2. close() inside an event loop creates one _watchdog_task (idempotent on 2nd call)
+        twitch_obj._close_requested.clear()
+        twitch_obj._watchdog_task = None
+        loop = asyncio.new_event_loop()
+        try:
+            async def run_close_twice():
+                twitch_obj.close()
+                t1 = twitch_obj._watchdog_task
+                twitch_obj.close()
+                t2 = twitch_obj._watchdog_task
+                self.assertIsNotNone(t1)
+                self.assertIs(t1, t2)
+                t1.cancel()
+                try:
+                    await t1
+                except asyncio.CancelledError:
+                    pass
+
+            loop.run_until_complete(run_close_twice())
+
+            # 3. _shutdown_watchdog triggers Discord alert, healthcheck error, and os._exit(1)
+            with patch("twitch.asyncio.sleep", new=AsyncMock()), \
+                 patch("os._exit") as mock_exit:
+                loop.run_until_complete(twitch_obj._shutdown_watchdog(timeout=5))
+                twitch_obj.discord.send_shutdown_stuck_alert.assert_awaited_once_with(5)
+                twitch_obj.healthcheck.update_error.assert_called_once()
+                mock_exit.assert_called_once_with(1)
+
+            # 4. Even if Discord alert fails, healthcheck error & os._exit(1) still run
+            twitch_obj.discord.send_shutdown_stuck_alert = AsyncMock(side_effect=RuntimeError("network down"))
+            twitch_obj.healthcheck.update_error.reset_mock()
+            with patch("twitch.asyncio.sleep", new=AsyncMock()), \
+                 patch("os._exit") as mock_exit:
+                loop.run_until_complete(twitch_obj._shutdown_watchdog(timeout=5))
+                twitch_obj.healthcheck.update_error.assert_called_once()
+                mock_exit.assert_called_once_with(1)
+        finally:
+            loop.close()
+
+    def test_discord_shutdown_stuck_alert(self):
+        """Verify send_shutdown_stuck_alert sends urgent embed with force=True when enabled"""
+        mock_twitch = MagicMock()
+        mock_twitch.settings.discord_webhook_url = "https://discord.com/api/webhooks/123/abc"
+        mock_twitch.settings.discord_notifications_enabled = True
+
+        notifier = DiscordNotifier(mock_twitch)
+        notifier._send_webhook = AsyncMock(return_value=True)
+
+        loop = asyncio.new_event_loop()
+        try:
+            ok = loop.run_until_complete(notifier.send_shutdown_stuck_alert(120))
+            self.assertTrue(ok)
+            notifier._send_webhook.assert_awaited_once()
+            payload = notifier._send_webhook.call_args[0][0]
+            kwargs = notifier._send_webhook.call_args[1]
+            self.assertTrue(kwargs.get("force"))
+            embed = payload["embeds"][0]
+            self.assertIn("Shutdown Stuck", embed["title"])
+            self.assertIn("120s", embed["description"])
+
+            # Disabled -> returns False without calling _send_webhook
+            notifier._send_webhook.reset_mock()
+            mock_twitch.settings.discord_notifications_enabled = False
+            ok_disabled = loop.run_until_complete(notifier.send_shutdown_stuck_alert(120))
+            self.assertFalse(ok_disabled)
+            notifier._send_webhook.assert_not_awaited()
+        finally:
+            loop.close()
+
+    def test_null_current_user_resilience(self):
+        """Verify fetch_inventory and _quick_inventory_check handle null currentUser/data without TypeError"""
+        from twitch import Twitch
+        from constants import State
+
+        twitch_obj = Twitch.__new__(Twitch)
+        twitch_obj._channel_blacklist = {}
+        twitch_obj._consecutive_gql_failures = 0
+        twitch_obj._last_network_error_time = 0
+        twitch_obj._state = State.INVENTORY_FETCH
+        twitch_obj._state_change = asyncio.Event()
+        twitch_obj.update_healthcheck = MagicMock()
+        twitch_obj.change_state = MagicMock()
+
+        loop = asyncio.new_event_loop()
+        try:
+            # 1. fetch_inventory with {"data": {"currentUser": None}}
+            twitch_obj.gql_request = AsyncMock(return_value={"data": {"currentUser": None}})
+            with patch("twitch.asyncio.sleep", new=AsyncMock()):
+                loop.run_until_complete(twitch_obj.fetch_inventory())
+            self.assertEqual(twitch_obj._consecutive_gql_failures, 1)
+            twitch_obj.update_healthcheck.assert_called_with(error=True)
+            twitch_obj.change_state.assert_called_with(State.INVENTORY_FETCH)
+
+            # 2. fetch_inventory with {"data": None}
+            twitch_obj.gql_request = AsyncMock(return_value={"data": None})
+            with patch("twitch.asyncio.sleep", new=AsyncMock()):
+                loop.run_until_complete(twitch_obj.fetch_inventory())
+            self.assertEqual(twitch_obj._consecutive_gql_failures, 2)
+
+            # 3. _quick_inventory_check with {"data": None} and {"data": {"currentUser": {"inventory": None}}}
+            twitch_obj.gql_request = AsyncMock(return_value={"data": None})
+            loop.run_until_complete(twitch_obj._quick_inventory_check())
+
+            twitch_obj.gql_request = AsyncMock(return_value={"data": {"currentUser": {"inventory": None}}})
+            loop.run_until_complete(twitch_obj._quick_inventory_check())
+        finally:
+            loop.close()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -553,6 +553,37 @@ class DiscordNotifier:
         }
         return await self._send_webhook({"embeds": [embed]})
 
+    async def send_shutdown_stuck_alert(self, timeout_seconds: int = 120) -> bool:
+        """Send an urgent alert when the shutdown process is stuck (GQL retry loop)."""
+        if not self.is_enabled:
+            return False
+
+        from version import __version__
+
+        embed = {
+            "title": "🔴 Shutdown Stuck — Manual Restart Required",
+            "description": (
+                f"**TDM has been trying to shut down for {timeout_seconds}s but is stuck in a GQL retry loop.**\n\n"
+                "The process will now force-exit. If Docker `restart: unless-stopped` is configured, "
+                "it will auto-restart. Otherwise, **manually restart the container**:\n"
+                "```\ndocker restart tdm\n```"
+            ),
+            "color": 15158332,  # Red (0xE74C3C)
+            "fields": [
+                {
+                    "name": "⚠️ What happened",
+                    "value": (
+                        "A SIGTERM/SIGINT was received but background tasks kept retrying "
+                        "GQL requests instead of exiting cleanly."
+                    ),
+                    "inline": False,
+                },
+            ],
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "footer": {"text": f"Twitch Drops Miner v{__version__} • Watchdog"}
+        }
+        return await self._send_webhook({"embeds": [embed]}, force=True)
+
     async def _send_webhook(self, payload: dict, max_retries: int = 3, force: bool = False) -> bool:
         """
         Internal method to send webhook with retry logic and error handling

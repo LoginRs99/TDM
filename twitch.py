@@ -236,6 +236,7 @@ class Twitch:
         self.healthcheck = get_healthcheck_writer()
         self._mnt_task: asyncio.Task[None] | None = None
         self._health_task: asyncio.Task[None] | None = None
+        self._watchdog_task: asyncio.Task[None] | None = None
         self._last_progress_timestamp: float = 0
         self._last_validation_time: float = 0
         self._validation_failures: int = 0
@@ -362,6 +363,12 @@ class Twitch:
         if remaining > 0:
             await asyncio.sleep(remaining)
 
+        if watchdog := getattr(self, "_watchdog_task", None):
+            if not watchdog.done():
+                watchdog.cancel()
+                with suppress(asyncio.CancelledError):
+                    await watchdog
+
     async def run(self):
         if self.settings.dump:
             with open(DUMP_PATH, 'w', encoding="utf8"): pass
@@ -409,6 +416,38 @@ class Twitch:
     def close(self):
         self.change_state(State.EXIT)
         self._close_requested.set()
+        # Start a watchdog that force-exits if shutdown takes too long
+        try:
+            loop = asyncio.get_running_loop()
+            existing = getattr(self, "_watchdog_task", None)
+            if existing is None or existing.done():
+                self._watchdog_task = loop.create_task(self._shutdown_watchdog())
+        except RuntimeError:
+            pass
+
+    async def _shutdown_watchdog(self, timeout: int = 120) -> None:
+        """
+        Safety net: if the process hasn't exited within `timeout` seconds
+        after close() was called, send a Discord alert and force-exit.
+        This prevents the GQL retry-loop-on-shutdown problem.
+        """
+        await asyncio.sleep(timeout)
+        # If we're still alive after the timeout, shutdown is stuck
+        logger.error(
+            f"Shutdown watchdog: process still alive {timeout}s after exit request. "
+            "Force-exiting to prevent GQL retry spam."
+        )
+        # Send a Discord notification before force-killing
+        try:
+            await self.discord.send_shutdown_stuck_alert(timeout)
+        except Exception:
+            pass  # Best-effort — don't block the force-exit
+        # Invalidate healthcheck so Docker knows we're dead
+        self.healthcheck.update_error("Shutdown stuck — watchdog force-exit")
+        # Give Discord a moment to deliver
+        await asyncio.sleep(2)
+        import os
+        os._exit(1)
 
     def save(self, *, force: bool = False) -> None:
         self.settings.save(force=force)
@@ -921,7 +960,12 @@ class Twitch:
                 context = await self.gql_request(
                     GQL_QUERIES["CurrentDrop"].with_variables({"channelID": str(channel.id)})
                 )
-                if (drop_data := context["data"]["currentUser"]["dropCurrentSession"]) and \
+                current_user = ((context or {}).get("data") or {}).get("currentUser")
+                if current_user is None:
+                    logger.warning("CurrentDrop query returned null currentUser, skipping cycle")
+                    await self._watch_sleep(self._current_watch_interval)
+                    continue
+                if (drop_data := current_user.get("dropCurrentSession")) and \
                    (gql_drop := self._drops.get(drop_data["dropID"])) and \
                    gql_drop.can_earn(channel):
                     
@@ -968,6 +1012,11 @@ class Twitch:
     @task_wrapper(critical=True)
     async def _health_check_loop(self) -> NoReturn:
         while True:
+            # Stop heartbeats once shutdown is requested so Docker healthcheck
+            # detects the stall and can auto-restart the container.
+            if self.close_requested:
+                logger.debug("Healthcheck loop stopping: shutdown requested")
+                return
             self.update_healthcheck()
             if metrics := getattr(self, "metrics", None):
                 metrics.heartbeat()
@@ -1200,6 +1249,9 @@ class Twitch:
         single_retry = True
         
         for delay in backoff:
+            # Bail out immediately if shutdown was requested — prevents GQL retry spam
+            if self.close_requested:
+                raise ExitRequest()
             try:
                 async with self._qgl_limiter:
                     auth = await self.get_auth()
@@ -1269,10 +1321,11 @@ class Twitch:
                     )
                     await asyncio.sleep(delay)
                     
+            except (GQLException, ExitRequest, LoginException):
+                raise
             except (RequestException, asyncio.TimeoutError) as e:
                 logger.warning(f"GQL request failed: {e}. Retrying in {delay:.1f}s")
-            except GQLException:
-                raise
+                await asyncio.sleep(delay)
             except Exception as e:
                 logger.error(f"Unexpected error in GQL request: {e}")
                 await asyncio.sleep(delay)
@@ -1291,10 +1344,18 @@ class Twitch:
                 self.gql_request(GQL_QUERIES["Inventory"]),
                 self.gql_request(GQL_QUERIES["Campaigns"])
             )
-            inventory = inv_resp["data"]["currentUser"]["inventory"]
+            # Guard against Twitch API returning null currentUser (transient auth failure)
+            inv_user = ((inv_resp or {}).get("data") or {}).get("currentUser")
+            camp_user = ((camp_resp or {}).get("data") or {}).get("currentUser")
+            if inv_user is None or inv_user.get("inventory") is None or camp_user is None:
+                raise GQLException(
+                    "Twitch API returned null currentUser — likely a transient auth glitch. "
+                    "Will retry on next cycle."
+                )
+            inventory = inv_user["inventory"]
             claimed_benefits = {b["id"]: timestamp(b["lastAwardedAt"]) for b in inventory["gameEventDrops"]}
             inventory_data = {c["id"]: c for c in inventory["dropCampaignsInProgress"] or []}
-            available_campaigns = {c["id"]: c for c in camp_resp["data"]["currentUser"]["dropCampaigns"] or [] if c["status"] in ("ACTIVE", "UPCOMING")}
+            available_campaigns = {c["id"]: c for c in camp_user["dropCampaigns"] or [] if c["status"] in ("ACTIVE", "UPCOMING")}
             
             fetch_campaigns_tasks: list[asyncio.Task[dict[str, JsonType]]] = [
                 asyncio.create_task(self.fetch_campaigns(campaigns_chunk))
@@ -1370,7 +1431,11 @@ class Twitch:
         try:
             logger.info("Running quick inventory check...")
             inv_resp = await self.gql_request(GQL_QUERIES["Inventory"])
-            inventory = inv_resp["data"]["currentUser"]["inventory"]
+            inv_user = ((inv_resp or {}).get("data") or {}).get("currentUser")
+            if inv_user is None or inv_user.get("inventory") is None:
+                logger.warning("Quick inventory check: Twitch returned null currentUser, skipping")
+                return
+            inventory = inv_user["inventory"]
             inventory_data = {c["id"]: c for c in inventory["dropCampaignsInProgress"] or []}
             
             for campaign_id, data in inventory_data.items():
