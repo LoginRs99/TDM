@@ -24,7 +24,10 @@ WORKDIR /home/appuser/app
 COPY --from=builder /opt/venv /opt/venv
 ENV PATH="/opt/venv/bin:$PATH"
 ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
-RUN playwright install --with-deps chromium \
+# Playwright's bundled Node.js driver needs libatomic1 before the CLI can start.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libatomic1 \
+    && playwright install --with-deps chromium \
     && chown -R appuser:appuser /ms-playwright \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
