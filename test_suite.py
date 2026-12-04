@@ -1551,5 +1551,253 @@ class TestShutdownAndNullResilience(unittest.TestCase):
             loop.close()
 
 
+
+
+class TestProgressRecoveryAndClaimWindow(unittest.TestCase):
+    def _make_drop_for_claim(self, campaign_end):
+        from types import SimpleNamespace
+        drop = TimedDrop.__new__(TimedDrop)
+        drop.claim_id = "user#campaign#drop"
+        drop.is_claimed = False
+        drop.campaign = SimpleNamespace(ends_at=campaign_end)
+        return drop
+
+    def test_claim_window_allows_claims_beyond_24_hours(self):
+        """An unclaimed Drop remains eligible throughout the documented 7-day window."""
+        campaign_end = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        drop = self._make_drop_for_claim(campaign_end)
+
+        for current_time in (
+            campaign_end + timedelta(hours=24, seconds=1),
+            campaign_end + timedelta(days=6, hours=23, minutes=59, seconds=59),
+        ):
+            with self.subTest(current_time=current_time), patch("inventory.datetime") as mocked_datetime:
+                mocked_datetime.now.return_value = current_time
+                self.assertTrue(drop.can_claim)
+
+    def test_claim_window_expires_at_seven_days(self):
+        """The claim window is exclusive at campaign end plus seven days."""
+        campaign_end = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        drop = self._make_drop_for_claim(campaign_end)
+
+        with patch("inventory.datetime") as mocked_datetime:
+            mocked_datetime.now.return_value = campaign_end + timedelta(days=7)
+            self.assertFalse(drop.can_claim)
+
+    def test_claim_window_still_requires_unclaimed_drop_and_claim_id(self):
+        campaign_end = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        drop = self._make_drop_for_claim(campaign_end)
+
+        with patch("inventory.datetime") as mocked_datetime:
+            mocked_datetime.now.return_value = campaign_end + timedelta(days=1)
+            drop.claim_id = None
+            self.assertFalse(drop.can_claim)
+            drop.claim_id = "user#campaign#drop"
+            drop.is_claimed = True
+            self.assertFalse(drop.can_claim)
+
+    def test_quick_inventory_check_resets_estimate_only_on_authoritative_change(self):
+        from twitch import Twitch
+
+        twitch = Twitch.__new__(Twitch)
+        twitch._last_inventory_fetch = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        twitch._campaigns = {}
+        drop = MagicMock()
+        drop.real_current_minutes = 10
+        drop.extra_current_minutes = constants.MAX_EXTRA_MINUTES
+        drop.is_claimed = False
+        drop.required_minutes = 60
+        campaign = MagicMock()
+        campaign.timed_drops = {"drop-1": drop}
+        twitch._campaigns = {"campaign-1": campaign}
+
+        response = {
+            "data": {
+                "currentUser": {
+                    "inventory": {
+                        "dropCampaignsInProgress": [{
+                            "id": "campaign-1",
+                            "game": {"id": "game-1"},
+                            "timeBasedDrops": [{
+                                "id": "drop-1",
+                                "self": {
+                                    "currentMinutesWatched": 12,
+                                    "isClaimed": False,
+                                },
+                            }],
+                        }],
+                    },
+                },
+            },
+        }
+        twitch.gql_request = AsyncMock(return_value=response)
+
+        loop = asyncio.new_event_loop()
+        try:
+            updated = loop.run_until_complete(twitch._quick_inventory_check({"drop-1"}))
+        finally:
+            loop.close()
+
+        self.assertEqual(updated, {"drop-1"})
+        self.assertEqual(drop.real_current_minutes, 12)
+        self.assertEqual(drop.extra_current_minutes, 0)
+        drop._on_state_changed.assert_called_once()
+
+    def test_quick_inventory_check_does_not_clear_estimate_when_server_is_unchanged(self):
+        from twitch import Twitch
+
+        twitch = Twitch.__new__(Twitch)
+        twitch._last_inventory_fetch = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        drop = MagicMock()
+        drop.real_current_minutes = 10
+        drop.extra_current_minutes = constants.MAX_EXTRA_MINUTES
+        drop.is_claimed = False
+        campaign = MagicMock()
+        campaign.timed_drops = {"drop-1": drop}
+        twitch._campaigns = {"campaign-1": campaign}
+        twitch.gql_request = AsyncMock(return_value={
+            "data": {
+                "currentUser": {
+                    "inventory": {
+                        "dropCampaignsInProgress": [{
+                            "id": "campaign-1",
+                            "game": {"id": "game-1"},
+                            "timeBasedDrops": [{
+                                "id": "drop-1",
+                                "self": {
+                                    "currentMinutesWatched": 10,
+                                    "isClaimed": False,
+                                },
+                            }],
+                        }],
+                    },
+                },
+            },
+        })
+
+        loop = asyncio.new_event_loop()
+        try:
+            updated = loop.run_until_complete(twitch._quick_inventory_check({"drop-1"}))
+        finally:
+            loop.close()
+
+        self.assertEqual(updated, set())
+        self.assertEqual(drop.real_current_minutes, 10)
+        self.assertEqual(drop.extra_current_minutes, constants.MAX_EXTRA_MINUTES)
+        drop._on_state_changed.assert_not_called()
+
+    def test_quick_inventory_check_resets_estimate_when_drop_is_claimed(self):
+        from twitch import Twitch
+
+        twitch = Twitch.__new__(Twitch)
+        twitch._last_inventory_fetch = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        drop = MagicMock()
+        drop.real_current_minutes = 10
+        drop.extra_current_minutes = constants.MAX_EXTRA_MINUTES
+        drop.is_claimed = False
+        drop.required_minutes = 60
+        campaign = MagicMock()
+        campaign.timed_drops = {"drop-1": drop}
+        twitch._campaigns = {"campaign-1": campaign}
+        twitch.gql_request = AsyncMock(return_value={
+            "data": {
+                "currentUser": {
+                    "inventory": {
+                        "dropCampaignsInProgress": [{
+                            "id": "campaign-1",
+                            "game": {"id": "game-1"},
+                            "timeBasedDrops": [{
+                                "id": "drop-1",
+                                "self": {
+                                    "currentMinutesWatched": 10,
+                                    "isClaimed": True,
+                                },
+                            }],
+                        }],
+                    },
+                },
+            },
+        })
+
+        loop = asyncio.new_event_loop()
+        try:
+            updated = loop.run_until_complete(twitch._quick_inventory_check({"drop-1"}))
+        finally:
+            loop.close()
+
+        self.assertEqual(updated, {"drop-1"})
+        self.assertTrue(drop.is_claimed)
+        self.assertEqual(drop.real_current_minutes, 60)
+        self.assertEqual(drop.extra_current_minutes, 0)
+
+    def test_recovery_keeps_channel_when_twitch_confirms_progress(self):
+        from twitch import Twitch
+
+        twitch = Twitch.__new__(Twitch)
+        twitch._quick_inventory_check = AsyncMock(return_value={"drop-1"})
+        twitch._last_progress_timestamp = 0
+        twitch._validation_failures = 2
+        twitch.change_state = MagicMock()
+        channel = MagicMock()
+        channel.name = "developer"
+
+        loop = asyncio.new_event_loop()
+        try:
+            recovered = loop.run_until_complete(
+                twitch._recover_estimated_progress(channel, [MagicMock(id="drop-1", is_claimed=False)])
+            )
+        finally:
+            loop.close()
+
+        self.assertTrue(recovered)
+        self.assertGreater(twitch._last_progress_timestamp, 0)
+        self.assertEqual(twitch._validation_failures, 0)
+        twitch.change_state.assert_not_called()
+
+    def test_recovery_switches_channel_when_twitch_confirms_no_progress(self):
+        from twitch import Twitch
+        from constants import State
+
+        twitch = Twitch.__new__(Twitch)
+        twitch._quick_inventory_check = AsyncMock(return_value=set())
+        twitch._last_progress_timestamp = 123
+        twitch.change_state = MagicMock()
+        channel = MagicMock()
+        channel.name = "developer"
+
+        loop = asyncio.new_event_loop()
+        try:
+            recovered = loop.run_until_complete(
+                twitch._recover_estimated_progress(channel, [MagicMock(id="drop-1")])
+            )
+        finally:
+            loop.close()
+
+        self.assertFalse(recovered)
+        self.assertEqual(twitch._last_progress_timestamp, 0)
+        twitch.change_state.assert_called_once_with(State.CHANNEL_SWITCH)
+
+    def test_campaign_bump_returns_all_drops_that_reach_estimate_limit(self):
+        from inventory import DropsCampaign
+
+        campaign = DropsCampaign.__new__(DropsCampaign)
+        first = MagicMock()
+        first._bump_minutes.return_value = True
+        second = MagicMock()
+        second._bump_minutes.return_value = False
+        campaign.timed_drops = {"first": first, "second": second}
+        campaign._twitch = MagicMock()
+        campaign.name = "Test campaign"
+        campaign.game = MagicMock()
+        campaign.game.name = "Test game"
+
+        stalled = campaign.bump_minutes(MagicMock())
+
+        self.assertEqual(stalled, [first])
+        first._bump_minutes.assert_called_once()
+        second._bump_minutes.assert_called_once()
+        campaign._twitch.change_state.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
