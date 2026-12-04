@@ -999,13 +999,17 @@ class Twitch:
                                 continue
                         
                 elif (active_campaign := self.get_active_campaign(channel)):
-                    active_campaign.bump_minutes(channel)
+                    stalled_drops = active_campaign.bump_minutes(channel)
                     logger.debug(f"Bumped minutes for {active_campaign.name}")
-                    
+                    if stalled_drops:
+                        await self._recover_estimated_progress(channel, stalled_drops)
+
             except GQLException as e:
                 logger.warning(f"GQL error during progress check: {e}")
                 if (active_campaign := self.get_active_campaign(channel)):
-                    active_campaign.bump_minutes(channel)
+                    stalled_drops = active_campaign.bump_minutes(channel)
+                    if stalled_drops:
+                        await self._recover_estimated_progress(channel, stalled_drops)
 
             await self._watch_sleep(interval - min(time() - last_sent, interval))
 
@@ -1427,40 +1431,98 @@ class Twitch:
                 await asyncio.sleep(retry_delay)
                 self.change_state(State.INVENTORY_FETCH)
                 
-    async def _quick_inventory_check(self):
+    async def _recover_estimated_progress(
+        self, channel: Channel, stalled_drops: list[TimedDrop]
+    ) -> bool:
+        """Refresh Twitch's authoritative progress before abandoning a stalled drop."""
+        stalled_drop_ids = {drop.id for drop in stalled_drops}
+        if not stalled_drop_ids:
+            return True
+
+        updated_drop_ids = await self._quick_inventory_check(stalled_drop_ids)
+        recovered_ids = {
+            drop.id
+            for drop in stalled_drops
+            if drop.id in updated_drop_ids and not drop.is_claimed
+        }
+        if recovered_ids:
+            self._last_progress_timestamp = time()
+            self._validation_failures = 0
+            logger.info(
+                "Recovered authoritative progress for %d stalled drop(s) on %s.",
+                len(recovered_ids),
+                channel.name,
+            )
+            return True
+
+        logger.warning(
+            "Twitch did not report usable progress for the stalled drop(s) on %s; switching channel.",
+            channel.name,
+        )
+        self._last_progress_timestamp = 0
+        self.change_state(State.CHANNEL_SWITCH)
+        return False
+
+    async def _quick_inventory_check(
+        self, drop_ids: set[str] | None = None
+    ) -> set[str]:
+        """Refresh authoritative progress; optionally limit updates to selected drops."""
+        updated_drop_ids: set[str] = set()
         try:
             logger.info("Running quick inventory check...")
             inv_resp = await self.gql_request(GQL_QUERIES["Inventory"])
             inv_user = ((inv_resp or {}).get("data") or {}).get("currentUser")
             if inv_user is None or inv_user.get("inventory") is None:
                 logger.warning("Quick inventory check: Twitch returned null currentUser, skipping")
-                return
+                return updated_drop_ids
             inventory = inv_user["inventory"]
             inventory_data = {c["id"]: c for c in inventory["dropCampaignsInProgress"] or []}
-            
+
             for campaign_id, data in inventory_data.items():
-                if campaign_id in self._campaigns and data.get("game"):
-                    campaign = self._campaigns[campaign_id]
-                    for drop_data in data.get("timeBasedDrops", []):
-                        if drop_id := drop_data.get("id"):
-                            if drop := campaign.timed_drops.get(drop_id):
-                                if "self" in drop_data:
-                                    old_minutes = drop.real_current_minutes
-                                    new_minutes = drop_data["self"]["currentMinutesWatched"]
-                                    if new_minutes != old_minutes:
-                                        logger.info(
-                                            f"Progress update: {drop.name} "
-                                            f"{old_minutes}->{new_minutes}/{drop.required_minutes}min"
-                                        )
-                                        drop.real_current_minutes = new_minutes
-                                        drop.is_claimed = drop_data["self"]["isClaimed"]
-            
+                if campaign_id not in self._campaigns or not data.get("game"):
+                    continue
+                campaign = self._campaigns[campaign_id]
+                for drop_data in data.get("timeBasedDrops", []):
+                    drop_id = drop_data.get("id")
+                    if not drop_id or (drop_ids is not None and drop_id not in drop_ids):
+                        continue
+                    drop = campaign.timed_drops.get(drop_id)
+                    if drop is None or "self" not in drop_data:
+                        continue
+
+                    drop_state = drop_data["self"]
+                    old_minutes = drop.real_current_minutes
+                    old_claimed = drop.is_claimed
+                    new_minutes = drop_state["currentMinutesWatched"]
+                    new_claimed = bool(drop_state["isClaimed"])
+
+                    if new_minutes != old_minutes or new_claimed != old_claimed:
+                        if new_minutes != old_minutes:
+                            logger.info(
+                                "Progress update: %s %s->%s/%s min",
+                                drop.name,
+                                old_minutes,
+                                new_minutes,
+                                drop.required_minutes,
+                            )
+                        # Twitch's inventory value is authoritative. Discard local estimates
+                        # only when the server has actually changed progress/claim state.
+                        drop.real_current_minutes = new_minutes
+                        drop.extra_current_minutes = 0
+                        drop.is_claimed = new_claimed
+                        if new_claimed:
+                            drop.real_current_minutes = drop.required_minutes
+                        drop._on_state_changed()
+                        updated_drop_ids.add(drop_id)
+
             logger.info("Quick inventory check completed")
             self._last_inventory_fetch = datetime.now(timezone.utc)
         except (GQLException, RequestException) as e:
             logger.warning(f"Quick inventory check failed: {e}")
         except Exception as e:
             logger.error(f"Unexpected error in quick inventory check: {e}")
+
+        return updated_drop_ids
 
     async def fetch_campaigns(self, campaigns_chunk: list[tuple[str, JsonType]]) -> dict[str, JsonType]:
         ids, auth = [c[0] for c in campaigns_chunk], await self.get_auth()

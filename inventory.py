@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 from channel import Channel
 from utils import timestamp, Game
 from exceptions import GQLException
-from constants import GQL_QUERIES, MAX_EXTRA_MINUTES, URLType, State
+from constants import GQL_QUERIES, MAX_EXTRA_MINUTES, URLType
 
 if TYPE_CHECKING:
     from collections import abc
@@ -23,6 +23,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("TwitchDrops")
 DIMS_PATTERN = re.compile(r'-\d+x\d+(?=\.(?:jpg|png|gif)$)', re.I)
+DROP_CLAIM_WINDOW = timedelta(days=7)
 
 
 def remove_dimensions(url: URLType) -> URLType:
@@ -141,15 +142,14 @@ class BaseDrop:
 
     @property
     def can_claim(self) -> bool:
-        # https://help.twitch.tv/s/article/mission-based-drops?language=en_US#claiming
-        # "If you are unable to claim the Drop in time, you will be able to claim it
-        # from the Drops Inventory page until 24 hours after the Drops campaign has ended."
+        # Twitch's Drops guide allows unclaimed Drops to be claimed for up to
+        # 7 days (168 hours) after the campaign ends.
+        # https://help.twitch.tv/s/article/mission-based-drops
         return (
             self.claim_id is not None
             and not self.is_claimed
-            and datetime.now(timezone.utc) < self.campaign.ends_at + timedelta(hours=24)
+            and datetime.now(timezone.utc) < self.campaign.ends_at + DROP_CLAIM_WINDOW
         )
-
     def update_claim(self, claim_id: str):
         self.claim_id = claim_id
 
@@ -481,13 +481,12 @@ class DropsCampaign:
             and any(drop._can_earn_within(stamp) for drop in self.drops)
         )
 
-    def bump_minutes(self, channel: Channel) -> None:
-        # NOTE: Use a temporary list to ensure all drops are bumped before checking
-        if any([drop._bump_minutes(channel) for drop in self.drops]):
-            # Executes if any drop's extra_current_minutes reach MAX_ESTIMATED_MINUTES
-            # TODO: Figure out a better way to handle this case
+    def bump_minutes(self, channel: Channel) -> list[TimedDrop]:
+        # Use a list so every timed drop is bumped before checking the results.
+        reached_estimate_limit = [drop for drop in self.drops if drop._bump_minutes(channel)]
+        if reached_estimate_limit:
             logger.warning(
                 f"At least one of the drops in campaign \"{self.name}({self.game.name})\" "
-                "has reached the maximum extra minutes limit!"
+                "has reached the maximum extra minutes limit; requesting authoritative progress."
             )
-            self._twitch.change_state(State.CHANNEL_SWITCH)
+        return reached_estimate_limit
